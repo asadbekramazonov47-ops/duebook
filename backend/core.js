@@ -26,7 +26,7 @@ const clean = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 class Fail extends Error { constructor(code, status = 400) { super(code); this.code = code; this.status = status; } }
 
 /** q(sql, params) -> rows; tg(method, body) -> result, throws on refusal */
-export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
+export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl, clock = Date.now }) {
   const one = async (s, p) => (await q(s, p))[0] || null;
   const hookSecret = () => sha('tally-webhook:' + botToken);
   let botName = null;
@@ -35,7 +35,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
   /* ---------- shared rules ---------- */
   const balance = async id => Number((await one(`select coalesce(sum(case when type='d' then amount else -amount end),0)::float8 b from tallybook.entries where customer_id=$1 and deleted_at is null`, [id])).b);
   const needShop = u => { if (!u.shop_id) throw new Fail('no_shop'); };
-  const customer = (u, id) => UUID.test(id || '') ? one(`select c.*, s.name shop from tallybook.customers c join tallybook.shops s on s.id=c.shop_id where c.id=$1 and c.shop_id=$2 and c.deleted_at is null`, [id, u.shop_id]) : null;
+  const customer = (u, id) => UUID.test(id || '') ? one(`select c.*, s.name shop, s.card from tallybook.customers c join tallybook.shops s on s.id=c.shop_id where c.id=$1 and c.shop_id=$2 and c.deleted_at is null`, [id, u.shop_id]) : null;
 
   async function upsertUser(from) {
     const l = String(from.language_code || '');
@@ -93,8 +93,53 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
     // A repeated id is the same tap sent twice: record it once.
     const e = await one(`insert into tallybook.entries(id,customer_id,type,amount,note,by_tg,by_name,due) values($1,$2,$3,$4,$5,$6,$7,$8::date) on conflict(id) do nothing returning id`, [id, cid, type, amount, note, u.tg_id, u.name, due]);
     if (e && type === 'p') await q(`update tallybook.customers set snooze=null where id=$1 and snooze is not null`, [cid]);
+    if (e && type === 'p' && await balance(cid) <= 0) await q(`update tallybook.customers set promise=null, promises=0 where id=$1`, [cid]);
     if (e) await tellCustomer(cid, 'n_entry', { type, amount, note, due });
     return { id, customer_id: cid, created };
+  }
+  /* ---------- what a customer can do from a reminder ---------- */
+  const btn = (text, data) => ({ text, callback_data: data });
+  const kb = rows => ({ inline_keyboard: rows.filter(r => r.length) });
+  const payKb = (l, id) => kb([[btn(say(l, 'b_paid'), 'pd:' + id), btn(say(l, 'b_when'), 'pm:' + id)]]);
+  const withCard = (l, text, card) => card && !text.includes(card) ? `${text}\n\n${say(l, 'card')}: ${card}` : text;
+  /** The customer's own page: only the person connected to it gets it. */
+  const own = (u, id) => UUID.test(id || '') ? one(`select c.id,c.name,c.shop_id,c.promises,s.name shop,s.card from tallybook.customers c join tallybook.shops s on s.id=c.shop_id where c.id=$1 and c.tg_id=$2 and c.deleted_at is null`, [id, u.tg_id]) : null;
+  const team = id => q(`select tg_id::float8 tg_id,lang from tallybook.users where shop_id=$1`, [id]);
+  const sumIn = (l, n) => `${money(n)} ${say(l, 'sum')}`;
+  const dayName = (l, d) => `${say(l, 'days7').split(' ')[new Date(d).getUTCDay()]} ${ddmm(d)}`;
+
+  /** "I paid": nothing changes in the book until someone at the shop confirms. */
+  async function claim(u, c, amount) {
+    const l = u.lang, b = await balance(c.id);
+    if (b <= 0) return say(l, 'nothing');
+    if ((await one(`select count(*)::int n from tallybook.claims where customer_id=$1 and created_at>now()-interval '24 hours'`, [c.id])).n >= 3) return say(l, 'cl_many');
+    const r = await one(`insert into tallybook.claims(customer_id,amount,by_tg) values($1,$2,$3) on conflict(customer_id) where status='open' do nothing returning id`, [c.id, amount, u.tg_id]);
+    if (!r) return say(l, 'cl_wait');
+    for (const m of await team(c.shop_id)) await quiet('sendMessage', { chat_id: m.tg_id, text: say(m.lang, 'cl_shop', { n: c.name, a: sumIn(m.lang, amount), b: sumIn(m.lang, b) }), reply_markup: kb([[btn(say(m.lang, 'b_got'), 'cy:' + r.id), btn(say(m.lang, 'b_notgot'), 'cn:' + r.id)]]) });
+    return say(l, 'cl_sent', { a: sumIn(l, amount) });
+  }
+  async function decide(u, id, yes) {
+    needShop(u);
+    const x = UUID.test(id || '') && await one(`select k.id,k.amount::float8 amount,k.customer_id,c.name,c.tg_id::float8 tg_id,s.name shop,coalesce(cu.lang,'uz') lang from tallybook.claims k join tallybook.customers c on c.id=k.customer_id join tallybook.shops s on s.id=c.shop_id left join tallybook.users cu on cu.tg_id=c.tg_id where k.id=$1 and c.shop_id=$2 and c.deleted_at is null`, [id, u.shop_id]);
+    if (!x) throw new Fail('not_found', 404);
+    const b = await balance(x.customer_id), stale = yes && b < x.amount;
+    // Whoever answers first decides.
+    if (!await one(`update tallybook.claims set status=$2, decided_by=$3 where id=$1 and status='open' returning id`, [id, yes && !stale ? 'yes' : 'no', u.tg_id])) throw new Fail('decided');
+    if (stale) return { ...x, stale, b };
+    if (yes) {
+      try { await addEntry(u, { id, customer_id: x.customer_id, type: 'p', amount: x.amount }); }
+      catch (e) { await q(`update tallybook.claims set status='open', decided_by=null where id=$1`, [id]); throw e; }
+    } else if (x.tg_id) await quiet('sendMessage', { chat_id: x.tg_id, text: say(x.lang, 'cl_nocust', { shop: x.shop, a: sumIn(x.lang, x.amount) }) });
+    return { ...x, b: await balance(x.customer_id) };
+  }
+  async function promise(u, c, day) {
+    const l = u.lang, b = await balance(c.id), ahead = isDay(day) ? (new Date(day) - new Date(todayUz())) / 864e5 : 0;
+    if (b <= 0) return say(l, 'nothing');
+    if (!(ahead >= 1 && ahead <= 31)) return say(l, 'expired');
+    // A promise holds reminders back, so it cannot be renewed for ever.
+    if (!await one(`update tallybook.customers set promise=$2::date, promises=promises+1 where id=$1 and promises<3 returning id`, [c.id, day])) return say(l, 'pr_many');
+    for (const m of await team(c.shop_id)) await quiet('sendMessage', { chat_id: m.tg_id, text: say(m.lang, 'pr_shop', { n: c.name, a: sumIn(m.lang, b), d: ddmm(day) }) });
+    return say(l, 'pr_ok', { d: ddmm(day) });
   }
   async function voidEntry(u, id, restore) {
     needShop(u);
@@ -118,33 +163,56 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
     const got = await one(`insert into tallybook.reminders(customer_id,kind,by_name) select $1,'bot',$2 where not exists(select 1 from tallybook.reminders where customer_id=$1 and kind<>'hand' and at>now()-interval '12 hours') returning id::text id`, [c.id, u.name]);
     if (!got) throw new Fail('reminded');
     const l = (await one(`select lang from tallybook.users where tg_id=$1`, [c.tg_id]))?.lang || 'uz';
-    if (!await quiet('sendMessage', { chat_id: Number(c.tg_id), text: String(text || '').trim().slice(0, 700) || say(l, 'remind', { n: c.name, shop: c.shop, a: `${money(b)} ${say(l, 'sum')}` }) })) {
+    if (!await quiet('sendMessage', { chat_id: Number(c.tg_id), text: withCard(l, String(text || '').trim().slice(0, 700) || say(l, 'remind', { n: c.name, shop: c.shop, a: sumIn(l, b) }), c.card), reply_markup: payKb(l, c.id) })) {
       await q(`delete from tallybook.reminders where id::text=$1`, [got.id]);
       throw new Fail('undelivered');
     }
     return { linked: true };
   }
-  const BOOK = `jsonb_build_object('id',c.id,'name',c.name,'phone',c.phone,'tg',c.tg,'linked',c.tg_id is not null,'token',c.link_token,'created',floor(extract(epoch from c.created_at)*1000),'snooze',coalesce(floor(extract(epoch from c.snooze)*1000),0),
+  const BOOK = `jsonb_build_object('id',c.id,'name',c.name,'phone',c.phone,'tg',c.tg,'linked',c.tg_id is not null,'token',c.link_token,'created',floor(extract(epoch from c.created_at)*1000),'snooze',coalesce(floor(extract(epoch from c.snooze)*1000),0),'promise',case when c.promise is null then 0 else floor(extract(epoch from (c.promise+time '23:59') at time zone '${ZONE}')*1000) end,
+    'claim',(select jsonb_build_object('id',k.id,'a',k.amount,'at',floor(extract(epoch from k.created_at)*1000)) from tallybook.claims k where k.customer_id=c.id and k.status='open'),
     'rem',(select coalesce(jsonb_agg(jsonb_build_object('at',floor(extract(epoch from r.at)*1000),'by',r.by_name,'kind',r.kind) order by r.at),'[]') from (select * from tallybook.reminders r where r.customer_id=c.id order by at desc limit 30) r),
     'entries',(select coalesce(jsonb_agg(jsonb_build_object('id',e.id,'t',e.type,'a',e.amount,'n',e.note,'at',floor(extract(epoch from e.created_at)*1000),'by',e.by_name,'by_tg',e.by_tg,'due',case when e.due is null then 0 else floor(extract(epoch from (e.due+time '23:59') at time zone '${ZONE}')*1000) end) order by e.created_at),'[]') from tallybook.entries e where e.customer_id=c.id and e.deleted_at is null))`;
 
   /** Hourly: shops whose hour has come send reminders to late customers who connected to the bot. */
   async function runDue() {
     const hour = new Date(Date.now() + 5 * 36e5).getUTCHours(); let n = 0;
-    for (const s of await q(`select id,name,late_days,every_days,tpl from tallybook.shops where auto and hour=$1`, [hour])) {
+    for (const s of await q(`select id,name,late_days,every_days,tpl,card from tallybook.shops where auto and hour=$1`, [hour])) {
       const rows = await q(`select ${BOOK} j, c.tg_id::float8 tg_id, coalesce(u.lang,'uz') lang from tallybook.customers c left join tallybook.users u on u.tg_id=c.tg_id where c.shop_id=$1 and c.deleted_at is null and c.tg_id is not null`, [s.id]), done = [];
       for (const { j, tg_id, lang } of rows) {
-        const x = info(j, { late: s.late_days, every: s.every_days }); if (!x.need) continue;
+        const x = info(j, { late: s.late_days, every: s.every_days }); 
+        // The promised day itself: one reminder, late or not.
+        const promised = x.promise && x.bal > 0 && !j.claim && new Date(x.promise + 5 * 36e5).toISOString().slice(0, 10) === todayUz();
+        if (!x.need && !promised) continue;
         // Logged first, so a second run in the same hour cannot send it again.
         const r = await one(`insert into tallybook.reminders(customer_id,kind) select $1,'auto' where not exists(select 1 from tallybook.reminders where customer_id=$1 and at>now()-interval '12 hours') returning id::text id`, [j.id]); if (!r) continue;
         const due = x.nextDue ? ddmm(new Date(x.nextDue + 5 * 36e5).toISOString()) : '';
-        const text = fill(s.tpl || say(lang, 'firm', { ism: '{ism}', summa: '{summa}', dokon: '{dokon}', muddat: '{muddat}' }), { ism: j.name, summa: money(x.bal), dokon: s.name, muddat: s.tpl || !due ? due : ` (${due})` });
-        if (await quiet('sendMessage', { chat_id: tg_id, text })) { n++; done.push(`${j.name}: ${money(x.bal)}`); }
+        const text = promised ? say(lang, 'pr_day', { n: j.name, shop: s.name, a: sumIn(lang, x.bal) }) : fill(s.tpl || say(lang, 'firm', { ism: '{ism}', summa: '{summa}', dokon: '{dokon}', muddat: '{muddat}' }), { ism: j.name, summa: money(x.bal), dokon: s.name, muddat: s.tpl || !due ? due : ` (${due})` });
+        if (await quiet('sendMessage', { chat_id: tg_id, text: withCard(lang, text, s.card), reply_markup: payKb(lang, j.id) })) { n++; done.push(`${j.name}: ${money(x.bal)}`); }
         else await q(`delete from tallybook.reminders where id::text=$1`, [r.id]);
       }
       if (done.length) for (const o of await q(`select tg_id::float8 tg_id,lang from tallybook.users where shop_id=$1 and role='owner'`, [s.id])) await quiet('sendMessage', { chat_id: o.tg_id, text: `${say(o.lang, 'auto_done')}\n${done.slice(0, 50).join('\n')}` });
     }
-    return { sent: n };
+    return { sent: n, weekly: await runWeekly() };
+  }
+
+  /** Figures for the 7 days ending on the given day, and who is late now. */
+  async function week(shop, l, end) {
+    const from = new Date(new Date(end) - 6 * 864e5).toISOString().slice(0, 10);
+    const r = await one(`select coalesce(sum(e.amount) filter(where e.type='d'),0)::float8 d, coalesce(sum(e.amount) filter(where e.type='p'),0)::float8 p from tallybook.entries e join tallybook.customers c on c.id=e.customer_id where c.shop_id=$1 and c.deleted_at is null and e.deleted_at is null and (e.created_at at time zone '${ZONE}')::date between $2::date and $3::date`, [shop.id, from, end]);
+    const xs = (await q(`select ${BOOK} j from tallybook.customers c where c.shop_id=$1 and c.deleted_at is null`, [shop.id])).map(({ j }) => ({ n: j.name, ...info(j, { late: shop.late_days, every: shop.every_days }) }));
+    const late = xs.filter(x => x.late).sort((a, b) => b.bal - a.bal);
+    return `${say(l, 'w_h')}: ${ddmm(from)}–${ddmm(end)}\n${shop.name}\n\n${say(l, 'w_given')}: ${sumIn(l, r.d)}\n${say(l, 'w_back')}: ${sumIn(l, r.p)}\n${say(l, 'total')}: ${sumIn(l, xs.reduce((a, x) => a + Math.max(0, x.bal), 0))}\n\n`
+      + (late.length ? `${say(l, 'w_late')} (${late.length}):\n${late.slice(0, 10).map(x => `${x.n}: ${money(x.bal)}`).join('\n')}${late.length > 10 ? '\n…' : ''}` : say(l, 'w_none'));
+  }
+  /** Mondays from the shop's hour on; the date is stored first, so it goes out once even if an hourly run is missed or repeated. */
+  async function runWeekly() {
+    const now = new Date(clock() + 5 * 36e5), day = now.toISOString().slice(0, 10); let n = 0;
+    if (now.getUTCDay() !== 1) return 0;
+    for (const s of await q(`update tallybook.shops s set weekly_at=$1::date where weekly and hour<=$2 and weekly_at is distinct from $1::date and exists(select 1 from tallybook.customers c where c.shop_id=s.id and c.deleted_at is null) returning id,name,late_days,every_days`, [day, now.getUTCHours()]))
+      for (const o of await q(`select tg_id::float8 tg_id,lang from tallybook.users where shop_id=$1 and role='owner'`, [s.id]))
+        if (await quiet('sendMessage', { chat_id: o.tg_id, text: await week(s, o.lang, new Date(new Date(day) - 864e5).toISOString().slice(0, 10)) })) n++;
+    return n;
   }
 
   /* ---------- website API ---------- */
@@ -186,7 +254,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
       const me = { tg_id: u.tg_id, name: u.name, lang: u.lang, role: u.role };
       if (!u.shop_id) return { me, shop: null };
       const r = await one(`select jsonb_build_object(
-        'shop',(select jsonb_build_object('name',name,'code',code,'lateDays',late_days,'every',every_days,'tpl',tpl,'auto',auto,'hour',hour) from tallybook.shops where id=$1),
+        'shop',(select jsonb_build_object('name',name,'code',code,'lateDays',late_days,'every',every_days,'tpl',tpl,'auto',auto,'hour',hour,'card',card,'weekly',weekly) from tallybook.shops where id=$1),
         'members',(select coalesce(jsonb_agg(jsonb_build_object('tg_id',tg_id,'name',name,'role',role) order by role,name),'[]') from tallybook.users where shop_id=$1),
         'customers',(select coalesce(jsonb_agg(${BOOK}),'[]') from tallybook.customers c where c.shop_id=$1 and c.deleted_at is null)) j`, [u.shop_id]);
       return { me, bot: await bot(), ...r.j };
@@ -206,7 +274,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
     async 'shop.set'(u, b) {
       if (u.role !== 'owner') throw new Fail('forbidden', 403);
       const int = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi ? v : null;
-      await q(`update tallybook.shops set late_days=coalesce($2::int,late_days), every_days=coalesce($3::int,every_days), hour=coalesce($4::int,hour), auto=coalesce($5::boolean,auto), tpl=coalesce($6::text,tpl) where id=$1`, [u.shop_id, int(b.lateDays, 1, 365), int(b.every, 1, 60), int(b.hour, 0, 23), typeof b.auto === 'boolean' ? b.auto : null, typeof b.tpl === 'string' ? b.tpl.trim().slice(0, 700) : null]);
+      await q(`update tallybook.shops set late_days=coalesce($2::int,late_days), every_days=coalesce($3::int,every_days), hour=coalesce($4::int,hour), auto=coalesce($5::boolean,auto), tpl=coalesce($6::text,tpl), card=coalesce($7::text,card), weekly=coalesce($8::boolean,weekly) where id=$1`, [u.shop_id, int(b.lateDays, 1, 365), int(b.every, 1, 60), int(b.hour, 0, 23), typeof b.auto === 'boolean' ? b.auto : null, typeof b.tpl === 'string' ? b.tpl.trim().slice(0, 700) : null, typeof b.card === 'string' ? clean(b.card, 60) : null, typeof b.weekly === 'boolean' ? b.weekly : null]);
     },
     /** Brings in a backup file from the earlier Tally. Entries already here are left alone. */
     async import(u, b) {
@@ -250,6 +318,8 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
       await q(`update tallybook.customers set deleted_at=null where id::text=$1 and shop_id=$2`, [String(b.id), u.shop_id]);
     },
     async 'cust.unlink'(u, b) { needShop(u); await q(`update tallybook.customers set tg_id=null, link_token=$3 where id::text=$1 and shop_id=$2`, [String(b.id), u.shop_id, rand(12)]); },
+    async 'claim.yes'(u, b) { const r = await decide(u, b.id, true); return { stale: !!r.stale }; },
+    async 'claim.no'(u, b) { await decide(u, b.id, false); },
     remind: (u, b) => remind(u, b.id, b.text),
     async lang(u, b) { if (isLang(b.lang)) await q(`update tallybook.users set lang=$2 where tg_id=$1`, [u.tg_id, b.lang]); },
     async logout(u, b, hash) { await q(`delete from tallybook.sessions where token_hash=$1`, [hash]); }
@@ -265,8 +335,6 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
   }
 
   /* ---------- Telegram ---------- */
-  const btn = (text, data) => ({ text, callback_data: data });
-  const kb = rows => ({ inline_keyboard: rows.filter(r => r.length) });
   const mainKb = l => ({ keyboard: [[say(l, 'm_list'), say(l, 'm_day'), say(l, 'm_app')].map(text => ({ text }))], resize_keyboard: true, is_persistent: true });
   const send = (id, text, reply_markup) => tg('sendMessage', { chat_id: id, text, ...(reply_markup && { reply_markup }) });
   const setState = (u, s) => q(`update tallybook.users set state=$2::text::jsonb where tg_id=$1`, [u.tg_id, s ? JSON.stringify(s) : null]);
@@ -319,10 +387,9 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
     return send(u.tg_id, `${say(u.lang, 'given')}: ${som(u, r.d)}\n${say(u.lang, 'back')}: ${som(u, r.p)}`);
   }
   async function mine(u) {
-    const r = await q(`select c.id,s.name from tallybook.customers c join tallybook.shops s on s.id=c.shop_id where c.tg_id=$1 and c.deleted_at is null order by s.name`, [u.tg_id]);
+    const r = await q(`select c.id,s.name,s.card from tallybook.customers c join tallybook.shops s on s.id=c.shop_id where c.tg_id=$1 and c.deleted_at is null order by s.name`, [u.tg_id]);
     if (!r.length) return send(u.tg_id, say(u.lang, 'mine_none'));
-    const lines = []; for (const c of r) lines.push(`${c.name}: ${balLine(u, await balance(c.id))}`);
-    return send(u.tg_id, lines.join('\n'));
+    for (const c of r) { const b = await balance(c.id), t = `${c.name}: ${balLine(u, b)}`; await send(u.tg_id, b > 0 ? withCard(u.lang, t, c.card) : t, b > 0 ? payKb(u.lang, c.id) : undefined); }
   }
   const langKb = () => kb([[btn("O'zbekcha", 'L:uz'), btn('Ўзбекча', 'L:uzc')], [btn('Русский', 'L:ru'), btn('English', 'L:en')]]);
   const hello = u => send(u.tg_id, say(u.lang, 'hello'), kb([[btn(say(u.lang, 'b_new'), 'new')], [btn(say(u.lang, 'b_join'), 'join')]]));
@@ -359,6 +426,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
       switch (cmd[1].toLowerCase()) {
         case 'qarzdorlar': return debtors(u);
         case 'bugun': return today(u);
+        case 'hafta': return u.role === 'owner' ? send(u.tg_id, await week(await one(`select id,name,late_days,every_days from tallybook.shops where id=$1`, [u.shop_id]), l, todayUz())) : send(u.tg_id, say(l, 'noright'));
         case 'ilova': return send(u.tg_id, say(l, 'm_app'), kb([[appBtn(u)]]));
         case 'kod': return u.role === 'owner' ? send(u.tg_id, say(l, 'code', { c: (await one(`select code from tallybook.shops where id=$1`, [u.shop_id])).code })) : send(u.tg_id, say(l, 'noright'));
         default: return send(u.tg_id, say(l, 'help'), mainKb(l));
@@ -366,6 +434,15 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
     }
 
     const st = u.state;
+    if (st?.s === 'paid') {
+      const p = parseNote(text), c = await own(u, st.c), a = p.name && u.shop_id ? 0 : parseAmount(text);
+      if (c && a > 0) {
+        const b = await balance(c.id);
+        if (b > 0 && a > b) return send(u.tg_id, say(l, 'cl_big', { b: som(u, b) }));
+        await setState(u, null); return send(u.tg_id, await claim(u, c, a));
+      }
+      await setState(u, null); // Something else was written: treat it as usual.
+    }
     if (!u.shop_id) {
       try {
         if (st?.s === 'shop') return ready(u, (await createShop(u, text)).name);
@@ -421,7 +498,31 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
       }
       case 'new': case 'join': if (u.shop_id) return ack(say(l, 'expired')); await setState(u, { s: k === 'new' ? 'shop' : 'code' }); await send(u.tg_id, say(l, k === 'new' ? 'ask_shop' : 'ask_code')); return ack();
     }
+    if (['pd', 'pa', 'pp', 'pm', 'pv'].includes(k)) {
+      const c = await own(u, id); if (!c) return ack(say(l, 'expired'), true);
+      const b = await balance(c.id); if (b <= 0) return ack(say(l, 'nothing'), true);
+      if (k === 'pd') await send(u.tg_id, say(l, 'cl_ask', { shop: c.shop, b: som(u, b) }), kb([[btn(say(l, 'b_all', { b: som(u, b) }), `pa:${c.id}:${b}`)], [btn(say(l, 'b_part'), 'pp:' + c.id)]]));
+      // The button carries the sum it showed; if the debt has changed since, ask again.
+      if (k === 'pa') { if (Number(extra) !== b) return ack(say(l, 'expired'), true); await edit(await claim(u, c, b)); }
+      if (k === 'pp') { await setState(u, { s: 'paid', c: c.id }); await send(u.tg_id, say(l, 'cl_part')); }
+      if (k === 'pm') {
+        const days = [1, 2, 3, 4, 5, 6, 7, 14, 30].map(n => new Date(new Date(todayUz()).getTime() + n * 864e5).toISOString().slice(0, 10));
+        const bs = days.map((d, i) => btn(i ? dayName(l, d) : `${say(l, 'tomorrow')} ${ddmm(d)}`, `pv:${c.id}:${d}`));
+        await send(u.tg_id, say(l, 'pr_ask'), kb([bs.slice(0, 3), bs.slice(3, 6), bs.slice(6)]));
+      }
+      if (k === 'pv') await edit(await promise(u, c, extra));
+      return ack();
+    }
     if (!u.shop_id) return ack(say(l, 'expired'));
+    if (k === 'cy' || k === 'cn') {
+      try {
+        const r = await decide(u, id, k === 'cy');
+        if (r.stale) await edit(say(l, 'cl_stale', { n: r.name, b: som(u, Math.max(0, r.b)) }));
+        else if (k === 'cy') await edit(`${say(l, 'saved')}: ${r.name} −${som(u, r.amount)}\n${balLine(u, r.b)}`, kb([[btn(say(l, 'b_undo'), 'u:' + id), btn('👤 ' + r.name, 'c:' + r.customer_id)]]));
+        else await edit(say(l, 'cl_no', { n: r.name, a: som(u, r.amount) }));
+        return ack();
+      } catch (e) { if (!(e instanceof Fail)) throw e; await edit(say(l, e.code === 'decided' ? 'cl_done' : 'expired')); return ack(); }
+    }
     if (k === 'c') { await card(u, id); return ack(); }
     if (k === 'r') {
       try { const r = await remind(u, id); return ack(say(l, r.linked ? 'r_ok' : 'expired')); }
@@ -465,7 +566,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl }) {
   /** Points the bot at this server. Safe to open any number of times. */
   async function setup() {
     await tg('setWebhook', { url: selfUrl + '/webhook', secret_token: await hookSecret(), allowed_updates: ['message', 'callback_query'] });
-    await tg('setMyCommands', { commands: [['qarzdorlar', "Qarzdorlar ro'yxati"], ['bugun', 'Bugungi hisob'], ['ilova', 'Ilovani ochish'], ['kod', "Sotuvchi qo'shish kodi"], ['qarzim', 'Mening qarzim'], ['til', 'Til / Язык / Language'], ['yordam', 'Yordam']].map(([command, description]) => ({ command, description })) });
+    await tg('setMyCommands', { commands: [['qarzdorlar', "Qarzdorlar ro'yxati"], ['bugun', 'Bugungi hisob'], ['hafta', 'Haftalik hisobot'], ['ilova', 'Ilovani ochish'], ['kod', "Sotuvchi qo'shish kodi"], ['qarzim', 'Mening qarzim'], ['til', 'Til / Язык / Language'], ['yordam', 'Yordam']].map(([command, description]) => ({ command, description })) });
     await tg('setChatMenuButton', { menu_button: { type: 'web_app', text: 'Tally', web_app: { url: webUrl } } });
     return { ok: true, bot: '@' + await bot() };
   }

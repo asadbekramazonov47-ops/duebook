@@ -35,7 +35,7 @@ async function api(op, body = {}) {
   }
   return j;
 }
-const ERR = { net: 'wfail', bad_code: 'bad_code', slow: 'e_slow', dup: 'e_dup', forbidden: 'e_owner', reminded: 'e_reminded', undelivered: 'e_undelivered', need_name: 'need_name', bad_amount: 'bad_amt' };
+const ERR = { net: 'wfail', bad_code: 'bad_code', slow: 'e_slow', dup: 'e_dup', forbidden: 'e_owner', reminded: 'e_reminded', decided: 'e_decided', undelivered: 'e_undelivered', need_name: 'need_name', bad_amount: 'bad_amt' };
 const why = e => t(ERR[e.code] || 'e_server');
 let seq = 0;
 async function refresh() {
@@ -61,6 +61,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && li
 const info = c => infoOf(c, { late: S.shop.lateDays, every: S.shop.every });
 function stat(x) {
   if (x.bal < 0) return t('over'); if (!x.bal) return t('f_clear');
+  if (x.promise) return t(x.broke ? 'prom_late' : 'prom_on', { d: dshort(x.promise) });
   if (x.nextDue) return x.dueLate ? t('due_past', { d: t('days', { d: Math.floor((Date.now() - x.nextDue) / DAY) + 1 }) }) : t('due_on', { d: dshort(x.nextDue) });
   const d = x.days ? t('ago', { d: x.days }) : t('today');
   return x.lastPay ? `${t('last')}: ${d}` : x.days ? `${t('never')} · ${t('days', { d: x.days })}` : t('never');
@@ -100,7 +101,7 @@ function render() {
   }
   if (S.view !== 'app') return;
   $('#slow').hidden = !S.stale;
-  renderHero(); renderQueue(); renderList(); if (S.open) renderSheet();
+  renderHero(); renderClaims(); renderQueue(); renderList(); if (S.open) renderSheet();
 }
 function renderHero() {
   let tot = 0, td = 0, tp = 0, deb = 0, late = 0;
@@ -111,6 +112,12 @@ function renderHero() {
   $('#hero').innerHTML = `<div><span class="lbl">${esc(t('total'))}</span><span class="big hand">${fmt(tot)}<small>${esc(t('sum'))}</small></span></div>
   <dl class="kpis"><div><dt>${esc(t('today_d'))}</dt><dd class="hand">${td ? '+' : ''}${fmt(td)}</dd></div><div><dt>${esc(t('today_p'))}</dt><dd class="hand blu">${tp ? '−' : ''}${fmt(tp)}</dd></div>
   <div><dt>${esc(t('debtors'))}</dt><dd class="hand">${deb}</dd></div><div><dt>${esc(t('late'))}</dt><dd class="hand ${late ? 'red' : ''}">${late}</dd></div></dl>`;
+}
+/** Customers who pressed "I paid" in the bot; the book changes only when the shop confirms. */
+function renderClaims() {
+  const cs = Object.values(S.cust).filter(c => c.claim).sort((a, b) => a.claim.at - b.claim.at);
+  $('#claims').innerHTML = cs.length ? `<div class="queue" data-open><div class="qlist"><h3 class="sub" style="margin:10px 0 0">${esc(t('claim_h'))}</h3>${cs.map(c => `<div class="qi"><div><button type="button" class="nm" data-open="${esc(c.id)}">${esc(c.name)}</button><small style="color:var(--soft)">${esc(t('balance'))}: ${fmt(info(c).bal)}</small></div><span class="amt hand" style="color:var(--blue)">−${fmt(c.claim.a)}</span>
+    <div class="act"><button type="button" class="pri" data-yes="${esc(c.claim.id)}">${esc(t('claim_yes'))}</button><button type="button" class="ghost" data-no="${esc(c.claim.id)}">${esc(t('claim_no'))}</button></div></div>`).join('')}</div></div>` : '';
 }
 function renderQueue() {
   const box = $('#queue'); if (!Object.keys(S.cust).length) { box.innerHTML = ''; return; }
@@ -198,6 +205,9 @@ function renderSettings() {
     <label class="fl"><span>${esc(t('bot_hour'))}</span><select id="sHour" style="width:100%">${opt(Array.from({ length: 17 }, (_, i) => i + 6), s.hour, h => h + ':00')}</select></label>
     <div class="two"><label class="fl"><span>${esc(t('s_late'))}</span><select id="sLate" style="width:100%">${opt([7, 14, 30, 60, 90], s.lateDays, d => t('s_days', { d }))}</select></label>
     <label class="fl"><span>${esc(t('s_every'))}</span><select id="sEvery" style="width:100%">${opt([1, 2, 3, 7, 14], s.every, d => t('s_every_v', { d }))}</select></label></div>
+    <label class="tog"><input type="checkbox" id="sWeekly" ${s.weekly ? 'checked' : ''}>${esc(t('s_weekly'))}</label>
+    <label class="fl"><span>${esc(t('s_card'))}</span><input id="sCard" maxlength="60" autocomplete="off" placeholder="8600 1234 5678 9012, Aziz A." value="${esc(s.card)}"></label>
+    <p class="note">${esc(t('s_card_hint'))}</p>
     <label class="fl"><span>${esc(t('s_tpl'))}</span><textarea id="sTpl" maxlength="700" placeholder="${esc(t('rt_soft'))}">${esc(s.tpl)}</textarea></label>
     <p class="note">${esc(t('s_tpl_hint'))}</p><button type="submit" class="pri" id="sSave">${esc(t('s_save'))}</button></form>` : `<p class="note">${esc(t('only_owner'))}</p>`}
    <h3>${esc(t('s_data'))}</h3><p class="note">${esc(t('cloud_note'))}${owner ? ' ' + esc(t('imp_q')) : ''}</p>
@@ -343,6 +353,14 @@ on('#sheet', 'click', async e => {
 on('#sheet', 'input', e => { if (e.target.id === 'rmTxt' && $('#rmLink')) $('#rmLink').href = link(S.cust[S.open], e.target.value); });
 const reminded = c => setTimeout(() => act('rem.add', { id: c.id }, { msg: t('reminded', { n: c.name }), op: 'rem.undo', body: { id: c.id } }), 400);
 async function botSend(c, text, btn) { btn.disabled = true; if (await act('remind', { id: c.id, text })) toast(t('bot_sent', { n: c.name })); btn.disabled = false; }
+on('#claims', 'click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.open) return openCust(b.dataset.open);
+  const yes = b.dataset.yes, id = yes || b.dataset.no; b.closest('.act').querySelectorAll('button').forEach(x => { x.disabled = true; });
+  const r = await act(yes ? 'claim.yes' : 'claim.no', { id });
+  if (!r) return renderClaims();
+  if (r.stale) toast(t('claim_stale')); else if (yes) toast(t('saved'), () => act('entry.del', { id })); else toast(t('claim_told'));
+});
 on('#queue', 'click', e => {
   const at = k => { const el = e.target.closest(`[data-${k}]`); return el && S.cust[el.dataset[k]]; }; let c;
   if (e.target.closest('#qToggle')) { S.qOpen = !S.qOpen; renderQueue(); $('#qToggle').focus(); }
@@ -355,7 +373,7 @@ on('#queue', 'click', e => {
 if (inTG) document.addEventListener('click', e => { const a = e.target.closest('a[href^="https://t.me/"]'); if (a) { e.preventDefault(); TG.openTelegramLink(a.href); } });
 on('#setBody', 'submit', async e => {
   e.preventDefault(); $('#sSave').disabled = true;
-  if (await act('shop.set', { auto: $('#sAuto').checked, hour: +$('#sHour').value, lateDays: +$('#sLate').value, every: +$('#sEvery').value, tpl: $('#sTpl').value })) toast(t('s_saved'));
+  if (await act('shop.set', { auto: $('#sAuto').checked, hour: +$('#sHour').value, lateDays: +$('#sLate').value, every: +$('#sEvery').value, tpl: $('#sTpl').value, card: $('#sCard').value, weekly: $('#sWeekly').checked })) toast(t('s_saved'));
   $('#sSave').disabled = false;
 });
 on('#setBody', 'change', async e => {

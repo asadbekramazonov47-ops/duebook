@@ -122,4 +122,58 @@ test('backup restores once; website-made ids; shop settings are the owner\'s', a
   const t2 = (await api('', 'auth.tma', { initData: w.initData(2, 'Vali') })).token; assert.equal((await api(t2, 'shop.set', { hour: 1 })).error, 'forbidden'); assert.equal((await api(t2, 'import', { customers })).error, 'forbidden');
 });
 
+test('"I paid": the shop confirms once, rejects, partial sums, strangers', async () => {
+  await api(tok, 'shop.set', { card: '8600 0000 0000 0000 Aziz', auto: true });
+  const m0 = await say(1, 'Aziz', 'Nodir akaga 90 ming nasiya'); await tap(1, 'Aziz', button(m0, /Saqlash/));
+  const get = async () => (await api(tok, 'state')).customers.find(x => x.name === 'Nodir aka');
+  let c = await get(); let m = await say(21, 'Nodir', '/start c_' + c.token); m = await tap(21, 'Nodir', button(m, /kelsin/));
+  assert.match(txt(m), /90 000[\s\S]*Karta: 8600/);
+  await api(tok, 'remind', { id: c.id }); assert.match(txt(w.sent), /8600/); const paid = button(w.sent, /To'ladim/);
+  assert.equal((await tap(22, 'Begona', paid)).some(x => x.m === 'sendMessage'), false);
+  m = await tap(21, 'Nodir', paid); const part = button(m, /qismi/), all = button(m, /Hammasi/);
+  await tap(21, 'Nodir', part); assert.match(txt(await say(21, 'Nodir', '200 ming')), /ko'p/);
+  m = await say(21, 'Nodir', '30 ming'); assert.match(txt(m), /Nodir aka 30 000 so'm to'laganini[\s\S]*yubordim/);
+  assert.equal((await get()).claim.a, 30000); assert.equal((await get()).entries.length, 1);
+  assert.match(txt(await tap(21, 'Nodir', all)), /kuting/);
+  const yes = button(m, /keldi/), no = button(m, /Kelmadi/);
+  await tap(21, 'Nodir', yes); assert.equal((await get()).entries.length, 1); // the customer cannot confirm for the shop
+  m = await tap(1, 'Aziz', yes); assert.match(txt(m), /30 000/); assert.ok(m.some(x => x.chat_id === 21));
+  assert.match(txt(await tap(1, 'Aziz', yes)), /allaqachon/); await tap(1, 'Aziz', no);
+  c = await get(); assert.deepEqual([c.entries.length, c.claim], [2, null]);
+  assert.equal((await tap(21, 'Nodir', all)).some(x => x.chat_id === 1), false); // that button showed the old sum
+  m = await tap(21, 'Nodir', await tap(21, 'Nodir', paid).then(x => button(x, /Hammasi/)));
+  m = await tap(1, 'Aziz', button(m, /Kelmadi/)); assert.ok(m.some(x => x.chat_id === 21 && /kelmagan/.test(x.text)));
+  assert.equal((await get()).entries.length, 2);
+  m = await tap(21, 'Nodir', await tap(21, 'Nodir', paid).then(x => button(x, /Hammasi/)));
+  await api(tok, 'entry.add', { id: randomUUID(), customer_id: c.id, type: 'p', amount: 50000 });
+  assert.equal((await api(tok, 'claim.yes', { id: (await get()).claim.id })).stale, true); assert.equal((await get()).entries.length, 3);
+  assert.match(txt(await tap(21, 'Nodir', await tap(21, 'Nodir', paid).then(x => button(x, /Hammasi/)))), /ko'p urinib/);
+});
+test('promise: holds reminders, reminds on the day, late after it, three at most, cleared by paying', async () => {
+  const get = async () => (await api(tok, 'state')).customers.find(x => x.name === 'Nodir aka'); let c = await get();
+  const hour = new Date(Date.now() + 5 * 36e5).getUTCHours(); await api(tok, 'shop.set', { hour, tpl: '' });
+  const set = (sql, ...p) => w.db.query(sql, p), fresh = () => set(`delete from tallybook.reminders`);
+  await fresh(); await set(`update tallybook.entries set due=current_date-5 where id=$1`, c.entries[0].id);
+  let m = await tap(21, 'Nodir', 'pm:' + c.id); m = await tap(21, 'Nodir', button(m, /Ertaga/));
+  assert.match(txt(m), /va'da berdi/); assert.ok((await get()).promise > Date.now());
+  const mine = r => r.out.filter(x => x.chat_id === 21);
+  assert.equal(mine(await w.cron()).length, 0);
+  await set(`update tallybook.customers set promise=(now() at time zone 'Asia/Tashkent')::date where id=$1`, c.id);
+  assert.match(txt(mine(await w.cron())), /va'da bergan kuningiz/); assert.equal(mine(await w.cron()).length, 0);
+  await fresh(); await set(`update tallybook.customers set promise=current_date-3 where id=$1`, c.id); await set(`update tallybook.entries set due=null where customer_id=$1`, c.id);
+  m = mine(await w.cron()); assert.equal(m.length, 1); assert.ok(button(m, /Qachon/));
+  await tap(21, 'Nodir', 'pv:' + c.id + ':2020-01-01'); const d = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+  await tap(21, 'Nodir', `pv:${c.id}:${d}`); await tap(21, 'Nodir', `pv:${c.id}:${d}`); assert.match(txt(await tap(21, 'Nodir', `pv:${c.id}:${d}`)), /3 marta/);
+  await api(tok, 'entry.add', { id: randomUUID(), customer_id: c.id, type: 'p', amount: 10000 }); assert.equal((await get()).promise, 0);
+});
+test('weekly report: Mondays, once, owners only, can be switched off', async () => {
+  await api(tok, 'shop.set', { hour: 10, auto: false });
+  assert.equal((await w.cron()).weekly, 0);
+  w.time.now = Date.parse('2026-12-28T04:00:00Z'); assert.equal((await w.cron()).weekly, 0); // 9:00
+  w.time.now = Date.parse('2026-12-28T06:00:00Z'); await api(tok, 'shop.set', { weekly: false }); assert.equal((await w.cron()).weekly, 0);
+  await api(tok, 'shop.set', { weekly: true }); const r = await w.cron(); assert.equal(r.weekly, 1);
+  assert.match(txt(r.out), /Haftalik hisobot: 21\.12–27\.12\nBaraka/); assert.equal((await w.cron()).weekly, 0);
+  const m = await say(1, 'Aziz', '/hafta'); assert.match(txt(m), /Berildi: [1-9][\s\S]*Qaytdi: [1-9][\s\S]*Kechikkanlar/); const t2 = (await api('', 'auth.tma', { initData: w.initData(33, 'Sotuvchi') })).token; await api(t2, 'shop.join', { code: (await api(tok, 'state')).shop.code }); assert.match(txt(await say(33, 'Sotuvchi', '/hafta')), /faqat do'kon egasi/);
+});
+
 after(() => w.close());

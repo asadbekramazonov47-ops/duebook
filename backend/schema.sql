@@ -97,3 +97,24 @@ alter table tallybook.drafts enable row level security;
 alter table tallybook.logins enable row level security;
 alter table tallybook.sessions enable row level security;
 insert into tallybook.config default values;
+
+-- 002: "I paid" claims, payment promises, weekly report.
+alter table tallybook.shops
+  add column card text not null default '' check (length(card) <= 60),
+  add column weekly boolean not null default true,
+  add column weekly_at date;
+alter table tallybook.customers
+  add column promise date,
+  add column promises int not null default 0;
+create table tallybook.claims (
+  id uuid primary key default gen_random_uuid(),
+  customer_id uuid not null references tallybook.customers(id) on delete cascade,
+  amount bigint not null check (amount between 1 and 100000000000),
+  status text not null default 'open' check (status in ('open','yes','no')),
+  by_tg bigint not null,
+  decided_by bigint,
+  created_at timestamptz not null default now()
+);
+create unique index on tallybook.claims (customer_id) where status = 'open';
+create index on tallybook.claims (customer_id, created_at);
+alter table tallybook.claims enable row level security;
