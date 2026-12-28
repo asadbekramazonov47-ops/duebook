@@ -393,9 +393,9 @@ on('#setBody', 'click', async e => {
     const cell = v => { v = String(v); if (/^[=+\-@]/.test(v) && !/^[+-]?\d+$/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; };
     const rows = [[t('f_name'), t('phone'), 'Telegram', t('balance'), t('due')], ...Object.values(S.cust).map(c => [c.name, c.phone, c.tg, info(c).bal, info(c).nextDue ? ymd(info(c).nextDue) : ''])].map(r => r.map(cell).join(',')).join('\r\n');
     if (inTG) return copy(rows);
-    save('tally.csv', '\ufeff' + rows, 'text/csv');
+    save('duebook.csv', '\ufeff' + rows, 'text/csv');
   }
-  if (id === 'bak') save(`tally-${ymd(Date.now())}.json`, JSON.stringify({ app: 'tally', v: 3, at: Date.now(), shop: { name: S.shop.name }, cust: S.cust }), 'application/json');
+  if (id === 'bak') save(`duebook-${ymd(Date.now())}.json`, JSON.stringify({ app: 'tally', v: 3, at: Date.now(), shop: { name: S.shop.name }, cust: S.cust }), 'application/json');
   if (id === 'leave') { $('#settings').hidden = true; act('shop.leave'); }
   if (id === 'logout') { await api('logout').catch(() => {}); token = null; LS.set('tally.token', null); S.cust = {}; S.view = 'login'; $('#settings').hidden = true; render(); }
 });

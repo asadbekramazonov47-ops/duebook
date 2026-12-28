@@ -1,4 +1,4 @@
-// Tally backend: one request handler for the website's API and the Telegram webhook.
+// Duebook backend: one request handler for the website's API and the Telegram webhook.
 // Database, Telegram and the clock are passed in, so the same code runs in Deno and in tests.
 import { parseNote, parseAmount, nameKey } from './parse.js';
 import { info, fill } from './ledger.js';
@@ -40,7 +40,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl, clock = D
   async function upsertUser(from) {
     const l = String(from.language_code || '');
     const lang = l.startsWith('ru') ? 'ru' : l.startsWith('en') ? 'en' : 'uz';
-    return one(`insert into tallybook.users(tg_id,name,lang) values($1,$2,$3) on conflict(tg_id) do update set name=excluded.name returning *, tg_id::float8 tg_id`, [from.id, clean(from.first_name, 30) || 'Tally', lang]);
+    return one(`insert into tallybook.users(tg_id,name,lang) values($1,$2,$3) on conflict(tg_id) do update set name=excluded.name returning *, tg_id::float8 tg_id`, [from.id, clean(from.first_name, 30) || 'Duebook', lang]);
   }
   async function createShop(u, name) {
     name = clean(name, 40);
@@ -567,7 +567,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl, clock = D
   async function setup() {
     await tg('setWebhook', { url: selfUrl + '/webhook', secret_token: await hookSecret(), allowed_updates: ['message', 'callback_query'] });
     await tg('setMyCommands', { commands: [['qarzdorlar', "Qarzdorlar ro'yxati"], ['bugun', 'Bugungi hisob'], ['hafta', 'Haftalik hisobot'], ['ilova', 'Ilovani ochish'], ['kod', "Sotuvchi qo'shish kodi"], ['qarzim', 'Mening qarzim'], ['til', 'Til / Язык / Language'], ['yordam', 'Yordam']].map(([command, description]) => ({ command, description })) });
-    await tg('setChatMenuButton', { menu_button: { type: 'web_app', text: 'Tally', web_app: { url: webUrl } } });
+    await tg('setChatMenuButton', { menu_button: { type: 'web_app', text: 'Duebook', web_app: { url: webUrl } } });
     return { ok: true, bot: '@' + await bot() };
   }
 

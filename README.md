@@ -1,4 +1,4 @@
-# Tally
+# Duebook
 
 Do'konlar uchun nasiya daftar: sayt, Telegram Mini App va Telegram bot bitta daftarga yozadi.
 
