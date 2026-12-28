@@ -570,13 +570,15 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl, clock = D
     await tg('setChatMenuButton', { menu_button: { type: 'web_app', text: 'Duebook', web_app: { url: webUrl } } });
     return { ok: true, bot: '@' + await bot() };
   }
-  /** Sets the site's logo as the bot's avatar. Separate from setup, so a photo chosen by hand is not replaced by accident. */
-  async function avatar() {
+  /** Gives the bot the product's name and logo. Separate from setup, so ones chosen by hand are not replaced by accident. */
+  async function brand() {
+    if ((await tg('getMyName', {})).name !== 'Duebook') await tg('setMyName', { name: 'Duebook' });
     const r = await fetch(new URL('logo.jpg', webUrl)); if (!r.ok) throw new Error('logo ' + r.status);
     const f = new FormData();
     f.set('photo', JSON.stringify({ type: 'static', photo: 'attach://logo' }));
     f.set('logo', new Blob([await r.arrayBuffer()], { type: 'image/jpeg' }), 'logo.jpg');
-    return { ok: await tg('setMyProfilePhoto', f) };
+    await tg('setMyProfilePhoto', f);
+    return { ok: true, ...await tg('getMyName', {}), ...await tg('getMyDescription', {}), ...await tg('getMyShortDescription', {}) };
   }
 
   const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'POST, GET, OPTIONS' };
@@ -588,7 +590,7 @@ export function createApp({ q, tg, botToken, cronKey, webUrl, selfUrl, clock = D
       if (path === 'webhook' && req.method === 'POST') return await webhook(req);
       if (path === 'cron' && req.method === 'POST') return same(req.headers.get('x-cron-key') || '', cronKey) ? json(await runDue()) : json({ error: 'auth' }, 401);
       if (path === 'setup' && req.method === 'POST') return same(req.headers.get('x-cron-key') || '', cronKey) ? json(await setup()) : json({ error: 'auth' }, 401);
-      if (path === 'avatar' && req.method === 'POST') return same(req.headers.get('x-cron-key') || '', cronKey) ? json(await avatar()) : json({ error: 'auth' }, 401);
+      if (path === 'brand' && req.method === 'POST') return same(req.headers.get('x-cron-key') || '', cronKey) ? json(await brand()) : json({ error: 'auth' }, 401);
       if (path === 'api' && req.method === 'POST') return json(await api(req));
       return json({ error: 'not_found' }, 404);
     } catch (e) {
