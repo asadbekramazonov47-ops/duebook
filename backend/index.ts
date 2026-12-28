@@ -21,8 +21,8 @@ async function start() {
     try {
       r = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
+        // A form carries a file; fetch sets its header itself.
+        ...(body instanceof FormData ? { body } : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
       });
     } catch { throw new Error(`telegram ${method}: no connection`); }
     const j = await r.json();
